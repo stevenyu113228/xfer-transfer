@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""xfer - tiny tailnet-only file drop server.
+
+Usage:
+  xfer serve [DIR] [--ttl SECONDS] [--port PORT] [--bind IP] [--readonly] [--name LABEL]
+  xfer list                       # show transfer dirs
+  xfer clean [--days N]           # delete old transfer dirs
+
+Prints the share URL on stdout. Ctrl-C / TTL expiry stops it.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path.home() / ".openclaw" / "transfer"
+INBOX = ROOT / "inbox"
+OUTBOX = ROOT / "outbox"
+
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>xfer - __LABEL__</title>
+<style>
+:root{color-scheme:dark}
+body{font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#15171c;color:#e6e8ee;margin:0;padding:28px;max-width:860px;margin:auto}
+h1{font-size:20px;margin:0 0 4px}
+.sub{color:#8b93a3;font-size:13px;margin-bottom:20px}
+#drop{border:2px dashed #3b4252;border-radius:14px;padding:38px 16px;text-align:center;cursor:pointer;transition:.15s;background:#1b1e25}
+#drop.hot{border-color:#7aa2f7;background:#1d2330}
+#drop b{color:#7aa2f7}
+.bar{height:6px;background:#262b35;border-radius:6px;overflow:hidden;margin-top:12px;display:none}
+.bar i{display:block;height:100%;width:0;background:#7aa2f7;transition:.1s}
+ul{list-style:none;padding:0;margin:22px 0 0}
+li{display:flex;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:10px;background:#1b1e25;margin-bottom:8px;font-size:14px}
+a{color:#7aa2f7;text-decoration:none}
+a:hover{text-decoration:underline}
+.muted{color:#8b93a3}
+#log{font-size:12px;color:#8b93a3;margin-top:14px;white-space:pre-wrap}
+</style></head><body>
+<h1>xfer <span class="muted" style="font-weight:400;font-size:14px">__LABEL__</span></h1>
+<div class="sub">Drag files here or click to upload. __MODE__</div>
+<div id="drop"><b>Click to choose files</b> or drag them here<br><span class="muted">(uploaded straight from the browser, no 25MB limit)</span>
+<input id="file" type="file" multiple hidden></div>
+<div class="bar" id="bar"><i></i></div>
+<div id="log"></div>
+<ul id="list">__LIST__</ul>
+<script>
+const drop=document.getElementById('drop'),file=document.getElementById('file'),bar=document.getElementById('bar'),fill=bar.firstElementChild,log=document.getElementById('log');
+const TOKEN=new URLSearchParams(location.search).get('t')||'';
+drop.onclick=()=>file.click();
+file.onchange=()=>send([...file.files]);
+['dragenter','dragover'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add('hot')}));
+['dragleave','drop'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove('hot')}));
+drop.addEventListener('drop',ev=>send([...ev.dataTransfer.files]));
+async function send(files){
+  bar.style.display='block';log.textContent='';
+  for(const f of files){
+    await new Promise((res)=>{
+      const x=new XMLHttpRequest();
+      x.open('POST','/api/upload?name='+encodeURIComponent(f.name)+(TOKEN?'&t='+TOKEN:''));
+      x.upload.onprogress=e=>{if(e.lengthComputable)fill.style.width=(e.loaded/e.total*100)+'%'};
+      x.onload=()=>{log.textContent+=(x.status<300?'✓ ':'✗ ')+f.name+' ('+x.status+')\\n';res()};
+      x.onerror=()=>{log.textContent+='✗ '+f.name+' (network)\\n';res()};
+      x.send(f);
+    });
+    fill.style.width='0';refresh();
+  }
+  bar.style.display='none';log.textContent+='Done.';
+}
+async function refresh(){
+  const r=await fetch('/api/list'+(TOKEN?'?t='+TOKEN:''));if(!r.ok)return;
+  const j=await r.json();
+  document.getElementById('list').innerHTML=j.files.map(f=>`<li><a href="/f/${encodeURIComponent(f.name)}${TOKEN?'?t='+TOKEN:''}">${f.name}</a><span class="muted">${f.size}</span></li>`).join('');
+}
+setInterval(refresh,4000);
+</script></body></html>"""
+
+
+def human(n: int) -> str:
+    f = float(n)
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if f < 1024 or u == "TB":
+            return f"{f:.0f} {u}" if u == "B" else f"{f:.1f} {u}"
+        f /= 1024
+    return f"{n} B"
+
+
+def safe_name(raw: str) -> str:
+    name = os.path.basename(raw.replace("\\", "/")).strip()
+    name = re.sub(r"[\x00-\x1f]", "", name)
+    name = name.replace("/", "_")
+    if not name or name in (".", ".."):
+        name = "upload.bin"
+    return name[:200]
+
+
+def free_path(dirpath: Path, name: str) -> Path:
+    p = dirpath / name
+    if not p.exists():
+        return p
+    stem, suffix = p.stem, p.suffix
+    for i in range(1, 10000):
+        cand = dirpath / f"{stem}-{i}{suffix}"
+        if not cand.exists():
+            return cand
+    return dirpath / f"{stem}-{secrets.token_hex(3)}{suffix}"
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "xfer/1.0"
+    protocol_version = "HTTP/1.1"
+
+    # --- helpers ---
+    def _authed(self, q: dict) -> bool:
+        if self.server.readonly:
+            # read-only: download needs token, upload disabled anyway
+            return q.get("t", [""])[0] == self.server.token
+        return q.get("t", [""])[0] == self.server.token or self.server.token in self.headers.get("Cookie", "")
+
+    def _send(self, code: int, body: bytes, ctype: str = "text/plain; charset=utf-8", extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj).encode(), "application/json")
+
+    # --- routes ---
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        path = urllib.parse.unquote(u.path)
+
+        if path == "/healthz":
+            return self._json({"ok": True, "label": self.server.label})
+
+        if not self._authed(q):
+            return self._send(401, b"xfer: bad or missing token\n")
+
+        if path == "/" or path == "/index.html":
+            return self._send(200, self._page().encode(), "text/html; charset=utf-8")
+
+        if path == "/api/list":
+            return self._json({"files": self._list()})
+
+        if path.startswith("/f/"):
+            return self._download(path[3:])
+
+        return self._send(404, b"not found\n")
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if not self._authed(q):
+            return self._send(401, b"xfer: bad or missing token\n")
+        if self.server.readonly:
+            return self._send(403, b"xfer: read-only session\n")
+        if u.path != "/api/upload":
+            return self._send(404, b"not found\n")
+
+        name = safe_name(q.get("name", ["upload.bin"])[0])
+        length = int(self.headers.get("Content-Length") or 0)
+        dest = free_path(self.server.directory, name)
+        tmp = dest.with_name(dest.name + ".part")
+        remaining = length
+        try:
+            with open(tmp, "wb") as f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1 << 20, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            os.replace(tmp, dest)
+        except Exception as e:  # noqa: BLE001
+            tmp.unlink(missing_ok=True)
+            return self._send(500, f"upload failed: {e}\n".encode())
+        self.server.log(f"UPLOAD {dest.name} {length} bytes")
+        return self._json({"ok": True, "name": dest.name, "size": length}, 201)
+
+    # --- internals ---
+    def _list(self):
+        out = []
+        for p in sorted(self.server.directory.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+            if p.is_file() and not p.name.endswith(".part") and not p.name.startswith("."):
+                st = p.stat()
+                out.append({"name": p.name, "size": human(st.st_size), "bytes": st.st_size,
+                            "mtime": int(st.st_mtime)})
+        return out
+
+    def _page(self):
+        mode = "Read-only share (download only)" if self.server.readonly else "Upload and download"
+        items = "".join(
+            f'<li><a href="/f/{urllib.parse.quote(f["name"])}?t={self.server.token}">{html.escape(f["name"])}</a>'
+            f'<span class="muted">{f["size"]}</span></li>' for f in self._list())
+        return PAGE.replace("__LABEL__", html.escape(self.server.label)).replace("__MODE__", mode).replace("__LIST__", items)
+
+    def _download(self, raw_name: str):
+        name = safe_name(raw_name)
+        p = self.server.directory / name
+        if not p.is_file() or p.name.endswith(".part") or p.name.startswith("."):
+            return self._send(404, b"not found\n")
+        size = p.stat().st_size
+        rng = self.headers.get("Range")
+        start, end = 0, size - 1
+        code = 200
+        if rng and rng.startswith("bytes="):
+            try:
+                s, _, e = rng[6:].partition("-")
+                start = int(s) if s else 0
+                end = int(e) if e else size - 1
+                end = min(end, size - 1)
+                if start > end or start >= size:
+                    return self._send(416, b"range not satisfiable\n")
+                code = 206
+            except ValueError:
+                start, end, code = 0, size - 1, 200
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(name)}")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(p, "rb") as f:
+            f.seek(start)
+            left = length
+            while left > 0:
+                chunk = f.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                left -= len(chunk)
+
+    def log_message(self, fmt, *args):  # quiet default logging
+        return
+
+
+def tailnet_ip() -> str:
+    try:
+        out = subprocess.check_output(["tailscale", "ip", "-4"], text=True, timeout=5).split()
+        if out:
+            return out[0]
+    except Exception:  # noqa: BLE001
+        pass
+    return "127.0.0.1"
+
+
+def cmd_serve(args):
+    mode = "outbox" if args.readonly else "inbox"
+    base = OUTBOX if args.readonly else INBOX
+    if args.dir:
+        directory = Path(args.dir).expanduser().resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+    else:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        directory = base / f"{stamp}-{secrets.token_hex(3)}"
+        directory.mkdir(parents=True, exist_ok=True)
+
+    ip = args.bind or tailnet_ip()
+    token = secrets.token_urlsafe(16)
+    label = args.name or directory.name
+
+    class S(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv = S((ip, args.port), Handler)
+    srv.directory = directory
+    srv.token = token
+    srv.label = label
+    srv.readonly = args.readonly
+
+    logfile = directory / ".xfer.log"
+    lock = threading.Lock()
+
+    def log(msg: str):
+        line = f"{datetime.now().isoformat(timespec='seconds')} {msg}"
+        with lock:
+            with open(logfile, "a") as f:
+                f.write(line + "\n")
+        print(line, flush=True)
+
+    srv.log = log
+    url = f"http://{ip}:{srv.server_port}/?t={token}"
+    print(json.dumps({"url": url, "dir": str(directory), "readonly": args.readonly,
+                      "ttl": args.ttl, "pid": os.getpid()}), flush=True)
+
+    def expire():
+        time.sleep(args.ttl)
+        log("TTL expired, shutting down")
+        srv.shutdown()
+
+    threading.Thread(target=expire, daemon=True).start()
+
+    def stop(*_):
+        log("signal received, shutting down")
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+
+
+def cmd_list(_args):
+    if not ROOT.exists():
+        print("no transfer dirs yet")
+        return
+    for p in sorted(ROOT.glob("*/*"), key=lambda x: x.stat().st_mtime, reverse=True):
+        if p.is_dir():
+            n = len([f for f in p.iterdir() if f.is_file() and not f.name.endswith(".part")])
+            print(f"{p}  files={n}  mtime={datetime.fromtimestamp(p.stat().st_mtime):%Y-%m-%d %H:%M}")
+
+
+def cmd_clean(args):
+    if not ROOT.exists():
+        return
+    cutoff = time.time() - args.days * 86400
+    for p in sorted(ROOT.glob("*/*")):
+        if p.is_dir() and p.stat().st_mtime < cutoff:
+            shutil.rmtree(p, ignore_errors=True)
+            print("removed", p)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="xfer")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("serve")
+    s.add_argument("dir", nargs="?", help="directory to serve (default: new inbox dir)")
+    s.add_argument("--ttl", type=int, default=3600)
+    s.add_argument("--port", type=int, default=0)
+    s.add_argument("--bind", default="")
+    s.add_argument("--readonly", action="store_true", help="serve outbox for download only")
+    s.add_argument("--name", default="")
+    s.set_defaults(func=cmd_serve)
+
+    l = sub.add_parser("list")
+    l.set_defaults(func=cmd_list)
+
+    c = sub.add_parser("clean")
+    c.add_argument("--days", type=int, default=7)
+    c.set_defaults(func=cmd_clean)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

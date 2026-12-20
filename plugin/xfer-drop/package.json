@@ -1,0 +1,22 @@
+{
+  "name": "openclaw-xfer-drop",
+  "version": "1.0.0",
+  "description": "Tailnet file drop slash command and agent tool.",
+  "type": "module",
+  "openclaw": {
+    "extensions": ["./index.js"],
+    "compat": {
+      "pluginApi": ">=2026.12.2",
+      "minGatewayVersion": "2026.12.2"
+    },
+    "build": {
+      "openclawVersion": "2026.12.3"
+    }
+  },
+  "peerDependencies": {
+    "openclaw": ">=2026.12.2"
+  },
+  "peerDependenciesMeta": {
+    "openclaw": { "optional": true }
+  }
+}

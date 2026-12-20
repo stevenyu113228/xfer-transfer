@@ -1,0 +1,27 @@
+{
+  "id": "xfer-drop",
+  "categories": ["tools"],
+  "name": "xfer drop",
+  "description": "Tailnet-only temporary file drop: /xfer opens a web upload page, xfer_drop tool shares big files back.",
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "tools": ["xfer_drop"]
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "bin": {
+        "type": "string",
+        "description": "Path to the xfer script (default: workspace bin/xfer)."
+      },
+      "defaultTtlSeconds": {
+        "type": "integer",
+        "minimum": 60,
+        "default": 3600
+      }
+    }
+  }
+}
